@@ -11,6 +11,7 @@ BOT_TAG_TIME = 0.6          # Seconds an enemy must stay adjacent for a bot to t
 HUMAN_TAG_COOLDOWN = 2.0    # Seconds between human Space-bar tag attempts
 REPLAN_INTERVAL = 0.45      # Seconds between periodic bot path refreshes
 FLAG_CAPTURE_TIME = 3.0     # Seconds of uncontested occupation to capture a flag
+AMBUSH_WAIT_TIME = 5.0      # Seconds a red bot waits at the most-visited tile to ambush
 WIN_SCORE = 100             # First team to reach this score wins
 MATCH_DURATION = 120.0      # Match length in seconds (2 minutes)
 
@@ -63,6 +64,11 @@ class Unit:
     swing_flash: float = 0.0
     swing_hit: bool = False
 
+    # Frequency-based ambush state (used by one red bot from round 2 onward)
+    ambush_target: tuple = None
+    ambush_state: str = None        # None, "travel", "wait", or "done"
+    ambush_wait_timer: float = 0.0
+
     stats: dict = field(
         default_factory=lambda: {
             "tags": 0,
@@ -93,6 +99,9 @@ class Unit:
         self.tagged_flash = 0.0
         self.swing_flash = 0.0
         self.swing_hit = False
+        self.ambush_target = None
+        self.ambush_state = None
+        self.ambush_wait_timer = 0.0
         for key in self.stats:
             self.stats[key] = 0
 
@@ -157,6 +166,11 @@ class Unit:
         self.replan_timer = 0.0
         self.tag_timers.clear()
         self.tagged_flash = 0.65
+        if self.ambush_state in ("travel", "wait"):
+            # Finish the ambush attempt once tagged and sent back to base
+            self.ambush_target = None
+            self.ambush_state = "done"
+            self.ambush_wait_timer = 0.0
         self.stats["times_tagged"] += 1
 
     def max_tag_progress(self):
@@ -210,11 +224,54 @@ def choose_target_flag(bot, flags, units):
 
 
 def update_bot_ai(bot, grid, flags, units, dt):
-    """Choose a flag target, compute a path using the bot's algorithm, and step forward."""
+    """Choose a flag target (or ambush tile), plan a path, and step forward."""
     if bot.is_human:
         return
 
     bot.replan_timer -= dt
+
+    # Handle frequency-based ambush before falling back to normal flag play
+    if bot.ambush_state in ("travel", "wait"):
+        if bot.moving_to is not None:
+            return
+
+        if bot.ambush_state == "travel":
+            goal = bot.ambush_target
+            if goal is None or not is_walkable(grid, goal):
+                bot.ambush_target = None
+                bot.ambush_state = "done"
+            elif bot.pos == goal:
+                bot.ambush_state = "wait"
+                bot.ambush_wait_timer = AMBUSH_WAIT_TIME
+                bot.path = [bot.pos]
+                return
+            else:
+                next_step_invalid = (
+                    len(bot.path) < 2
+                    or bot.path[0] != bot.pos
+                    or bot.path[-1] != goal
+                    or not is_walkable(grid, bot.path[1])
+                )
+                if next_step_invalid or bot.replan_timer <= 0.0:
+                    result = find_path(bot.algorithm, grid, bot.pos, goal)
+                    bot.path = result["path"]
+                    bot.replan_timer = REPLAN_INTERVAL
+                    bot.stats["replans"] += 1
+                    bot.stats["nodes_expanded"] += result["nodes_expanded"]
+                if len(bot.path) >= 2:
+                    bot.start_move(grid, bot.path[1])
+                return
+
+        if bot.ambush_state == "wait":
+            bot.ambush_wait_timer = max(0.0, bot.ambush_wait_timer - dt)
+            if bot.ambush_wait_timer > 0.0:
+                bot.path = [bot.pos]
+                return
+            # Done waiting (~5 s); return to normal flag capture play
+            bot.ambush_target = None
+            bot.ambush_state = "done"
+            bot.target_flag_idx = None
+            bot.replan_timer = 0.0
 
     if bot.moving_to is not None:
         return

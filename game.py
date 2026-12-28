@@ -1,9 +1,11 @@
 """Flag Isle — Pygame 2D top-down team capture game and headless simulation."""
 
+import array
 import math
 
 from algorithms import ALGORITHM_LABELS, ALGORITHM_SHORT
 from bots import (
+    AMBUSH_WAIT_TIME,
     FLAG_CAPTURE_TIME,
     HUMAN_TAG_COOLDOWN,
     MATCH_DURATION,
@@ -15,6 +17,7 @@ from bots import (
     update_bot_tags,
 )
 from map import (
+    BLUE_BASE,
     BLUE_BASE_ZONE,
     FLAG_POSITIONS,
     FOREST,
@@ -27,8 +30,13 @@ from map import (
     ROCK,
     WATER,
     in_bounds,
+    is_walkable,
     load_map,
+    manhattan,
 )
+
+# Minimum Manhattan distance from Blue base for a tile to qualify as an ambush spot
+AMBUSH_MIN_BLUE_DIST = 6
 
 # Blue bots always use A*. Red bots switch modes via keys 1, 2, 3, 4.
 BLUE_BOT_ALGOS = ["a_star", "a_star"]
@@ -110,13 +118,18 @@ class GameSimulation:
         self.winner = None
         self.win_reason = ""
 
+        # Session-persistent tile visit counts for the human player (kept across rounds)
+        self.visit_counts = [[0 for _ in range(GRID_WIDTH)] for _ in range(GRID_HEIGHT)]
+        self.round_number = 1
+        self.ambush_tile = None
+
     def red_mode_label(self):
         """Return a short human-readable label for the active Red bot mode."""
         if self.red_mode in RED_MODES:
             return f"[{self.red_mode}] {RED_MODES[self.red_mode][0]}"
         return ", ".join(ALGORITHM_LABELS[a] for a in self.red_algos)
 
-    def set_red_mode(self, mode_key):
+    def set_red_mode(self, mode_key, advance_round=True):
         """Switch Red bots' algorithm mode (1-4) and restart the round if it changed."""
         if mode_key not in RED_MODES:
             raise ValueError(f"Unknown red mode: {mode_key!r}")
@@ -128,7 +141,7 @@ class GameSimulation:
         red_bots = [u for u in self.units if u.team == "red" and not u.is_human]
         for bot, algo in zip(red_bots, self.red_algos):
             bot.algorithm = algo
-        self.reset()
+        self.reset(advance_round=advance_round)
         return True
 
     def _build_units(self):
@@ -177,8 +190,43 @@ class GameSimulation:
                 return unit
         return None
 
-    def reset(self):
-        """Reset all units, flags, scores, and timers for a new match."""
+    def get_ambush_tile(self):
+        """Return the human's most visited walkable tile away from the Blue base, or None."""
+        best_tile = None
+        best_count = 0
+        for y in range(GRID_HEIGHT):
+            for x in range(GRID_WIDTH):
+                count = self.visit_counts[y][x]
+                if count <= 0:
+                    continue
+                if not is_walkable(self.grid, (x, y)):
+                    continue
+                if manhattan((x, y), BLUE_BASE) < AMBUSH_MIN_BLUE_DIST:
+                    continue
+                if count > best_count:
+                    best_count = count
+                    best_tile = (x, y)
+        return best_tile
+
+    def _assign_ambush_bot(self):
+        """From round 2 onward, send one red bot to ambush the most visited tile."""
+        self.ambush_tile = None
+        if not self.include_human or self.round_number < 2:
+            return
+        tile = self.get_ambush_tile()
+        if tile is None:
+            return
+        red_bots = [u for u in self.units if u.team == "red" and not u.is_human]
+        if not red_bots:
+            return
+        ambusher = red_bots[0]
+        ambusher.ambush_target = tile
+        ambusher.ambush_state = "travel"
+        ambusher.ambush_wait_timer = AMBUSH_WAIT_TIME
+        self.ambush_tile = tile
+
+    def reset(self, advance_round=True):
+        """Reset round state while keeping the human tile visit heatmap across rounds."""
         for flag in self.flags:
             flag.reset()
         for unit in self.units:
@@ -189,6 +237,9 @@ class GameSimulation:
         self.game_over = False
         self.winner = None
         self.win_reason = ""
+        if advance_round:
+            self.round_number += 1
+        self._assign_ambush_bot()
 
     def step(self, dt, human_move_dir=None, human_tag_pressed=False):
         """Advance simulation by dt seconds and return a list of visual events."""
@@ -215,9 +266,11 @@ class GameSimulation:
             if not unit.is_human:
                 update_bot_ai(unit, self.grid, self.flags, self.units, dt)
 
-        # 3. Advance unit movement and visual cooldown timers
+        # 3. Advance unit movement and record each tile entry for the human player
         for unit in self.units:
-            unit.update_movement(dt)
+            arrived = unit.update_movement(dt)
+            if arrived and unit.is_human:
+                self.visit_counts[unit.pos[1]][unit.pos[0]] += 1
 
         # 4. Bot auto-tag check (0.6 s adjacency rule)
         for tag_event in update_bot_tags(self.units, dt):
@@ -402,6 +455,43 @@ def _draw_water_ripples(pygame, screen, grid, anim_time):
                 rx = x * TILE_SIZE + 8 + int(phase * 4)
                 ry = TOP_HUD_HEIGHT + y * TILE_SIZE + 14
                 pygame.draw.line(screen, COL_WATER_FOAM, (rx, ry), (rx + 10, ry), 2)
+
+
+def _draw_heatmap(pygame, screen, sim, fonts):
+    """Draw the session-wide human tile visit heatmap and mark the ambush spot."""
+    max_count = max(max(row) for row in sim.visit_counts)
+    overlay = pygame.Surface((MAP_PIXEL_W, MAP_PIXEL_H), pygame.SRCALPHA)
+
+    if max_count > 0:
+        for y in range(GRID_HEIGHT):
+            for x in range(GRID_WIDTH):
+                count = sim.visit_counts[y][x]
+                if count <= 0:
+                    continue
+                ratio = count / max_count
+                # Yellow (low) -> orange (mid) -> red-orange (high)
+                r = 255
+                g = int(225 - ratio * 155)
+                b = int(60 - ratio * 45)
+                alpha = int(65 + ratio * 115)
+                rect = pygame.Rect(x * TILE_SIZE + 1, y * TILE_SIZE + 1, TILE_SIZE - 2, TILE_SIZE - 2)
+                pygame.draw.rect(overlay, (r, g, b, alpha), rect, border_radius=3)
+
+                lbl = fonts["micro"].render(str(count), True, (24, 18, 12))
+                overlay.blit(lbl, lbl.get_rect(center=(x * TILE_SIZE + TILE_SIZE // 2, y * TILE_SIZE + TILE_SIZE // 2)))
+
+    screen.blit(overlay, (0, TOP_HUD_HEIGHT))
+
+    # Highlight active ambush tile (round 2+) or next-round candidate (round 1)
+    target = sim.ambush_tile if sim.ambush_tile is not None else sim.get_ambush_tile()
+    if target is not None:
+        tx, ty = target
+        rect = pygame.Rect(tx * TILE_SIZE + 1, TOP_HUD_HEIGHT + ty * TILE_SIZE + 1, TILE_SIZE - 2, TILE_SIZE - 2)
+        pygame.draw.rect(screen, (255, 64, 180), rect, width=3, border_radius=4)
+        tag = fonts["micro"].render("AMB", True, COL_WHITE)
+        bg = tag.get_rect(midtop=(rect.centerx, rect.bottom + 1)).inflate(4, 1)
+        pygame.draw.rect(screen, (180, 30, 120), bg, border_radius=2)
+        screen.blit(tag, tag.get_rect(center=bg.center))
 
 
 def _draw_paths(pygame, screen, sim):
@@ -623,6 +713,14 @@ def _draw_units(pygame, screen, sim, fonts):
                 end_angle = start_angle - tag_ratio * 2 * math.pi
                 pygame.draw.arc(screen, COL_GOLD, rect, end_angle, start_angle, 3)
 
+            # Ambush wait countdown ring (~5 s) when holding the most visited tile
+            if unit.ambush_state == "wait" and AMBUSH_WAIT_TIME > 0.0:
+                wait_ratio = min(1.0, unit.ambush_wait_timer / AMBUSH_WAIT_TIME)
+                rect = pygame.Rect(cx - 20, cy - 20, 40, 40)
+                start_angle = math.pi / 2
+                end_angle = start_angle - wait_ratio * 2 * math.pi
+                pygame.draw.arc(screen, (255, 118, 52), rect, end_angle, start_angle, 3)
+
         _draw_player_sprite(pygame, screen, unit, cx, cy, fonts)
 
 
@@ -632,7 +730,7 @@ def _draw_popups(pygame, screen, popups, fonts):
         screen.blit(txt, txt.get_rect(center=(int(p["x"]), int(p["y"]))))
 
 
-def _draw_hud(pygame, screen, sim, fonts, show_paths):
+def _draw_hud(pygame, screen, sim, fonts, show_paths, show_heatmap=False):
     # Top HUD bar
     pygame.draw.rect(screen, COL_HUD, (0, 0, WINDOW_W, TOP_HUD_HEIGHT))
     pygame.draw.line(screen, COL_HUD_BORDER, (0, TOP_HUD_HEIGHT - 1), (WINDOW_W, TOP_HUD_HEIGHT - 1), 2)
@@ -643,8 +741,9 @@ def _draw_hud(pygame, screen, sim, fonts, show_paths):
     red_flags = sum(1 for f in sim.flags if f.owner == "red")
 
     # Blue score block
-    screen.blit(fonts["bold"].render(f"BLUE  {blue_score}", True, COL_BLUE_SOFT), (18, 8))
-    screen.blit(fonts["tiny"].render(f"Flags: {blue_flags}", True, COL_MUTED), (18, 34))
+    screen.blit(fonts["bold"].render(f"BLUE  {blue_score}", True, COL_BLUE_SOFT), (18, 6))
+    screen.blit(fonts["tiny"].render(f"Flags: {blue_flags}", True, COL_MUTED), (18, 30))
+    screen.blit(fonts["tiny"].render(f"Round: {sim.round_number}", True, COL_GOLD if sim.round_number >= 2 else COL_MUTED), (18, 47))
     pygame.draw.rect(screen, (38, 52, 70), (145, 16, 180, 14), border_radius=5)
     if blue_score > 0:
         w = int(180 * (blue_score / WIN_SCORE))
@@ -687,9 +786,11 @@ def _draw_hud(pygame, screen, sim, fonts, show_paths):
 
     # Red score block
     red_txt = fonts["bold"].render(f"{red_score}  RED", True, COL_RED_SOFT)
-    screen.blit(red_txt, red_txt.get_rect(topright=(WINDOW_W - 18, 8)))
+    screen.blit(red_txt, red_txt.get_rect(topright=(WINDOW_W - 18, 6)))
     rf_txt = fonts["tiny"].render(f"Flags: {red_flags}", True, COL_MUTED)
-    screen.blit(rf_txt, rf_txt.get_rect(topright=(WINDOW_W - 18, 34)))
+    screen.blit(rf_txt, rf_txt.get_rect(topright=(WINDOW_W - 18, 30)))
+    hm_txt = fonts["tiny"].render(f"Heat: {'ON' if show_heatmap else 'OFF'}", True, COL_GOLD if show_heatmap else COL_MUTED)
+    screen.blit(hm_txt, hm_txt.get_rect(topright=(WINDOW_W - 18, 47)))
     pygame.draw.rect(screen, (38, 52, 70), (WINDOW_W - 325, 16, 180, 14), border_radius=5)
     if red_score > 0:
         w = int(180 * (red_score / WIN_SCORE))
@@ -708,13 +809,189 @@ def _draw_hud(pygame, screen, sim, fonts, show_paths):
     pygame.draw.rect(screen, COL_HUD, (0, by, WINDOW_W, BOTTOM_HUD_HEIGHT))
     pygame.draw.line(screen, COL_HUD_BORDER, (0, by), (WINDOW_W, by), 2)
 
-    controls = "WASD/Arrows:Move | Space:Tag(2s) | 1:A* 2:DJ 3:GR 4:Mix | P:Paths | R:Reset | Esc:Quit"
+    controls = "WASD/Arrows:Move | Space:Tag | 1-4:Red | H:Heat | P:Paths | Tab:Pause | R:Reset | Esc:Quit"
     screen.blit(fonts["tiny"].render(controls, True, COL_MUTED), (12, by + 10))
 
-    blue_names = ", ".join(ALGORITHM_SHORT[a] for a in sim.blue_algos)
+    blue_names = ",".join(ALGORITHM_SHORT[a] for a in sim.blue_algos)
     legend = f"Blue:YOU,{blue_names} | Red:{sim.red_mode_label()}"
     leg_surf = fonts["tiny"].render(legend, True, COL_WHITE)
     screen.blit(leg_surf, leg_surf.get_rect(midright=(WINDOW_W - 12, by + BOTTOM_HUD_HEIGHT // 2)))
+
+
+def _make_tone_bytes(segments, sample_rate=22050, channels=1):
+    """Synthesize a simple 16-bit signed PCM sound buffer (no external audio files)."""
+    samples = array.array("h")
+    phase = 0.0
+    for freq_start, freq_end, duration, volume, wave in segments:
+        count = max(1, int(sample_rate * duration))
+        fade = max(1, min(int(sample_rate * 0.008), count // 3))
+        for i in range(count):
+            t = i / count
+            freq = freq_start + (freq_end - freq_start) * t
+            phase += (2.0 * math.pi * freq) / sample_rate
+            if wave == "square":
+                raw = 1.0 if math.sin(phase) >= 0.0 else -1.0
+            else:
+                raw = math.sin(phase)
+
+            # Smooth fade-in/out envelope prevents clicks at segment edges
+            env = 1.0
+            if i < fade:
+                env = i / fade
+            elif i >= count - fade:
+                env = (count - 1 - i) / fade
+
+            val = max(-32767, min(32767, int(raw * volume * env * 32767)))
+            for _ in range(channels):
+                samples.append(val)
+    return samples.tobytes()
+
+
+def _build_sounds(pygame):
+    """Create procedural Pygame Sound objects, returning {} if audio is unavailable."""
+    try:
+        info = pygame.mixer.get_init()
+        if info is None:
+            pygame.mixer.init(frequency=22050, size=-16, channels=1, buffer=512)
+            info = pygame.mixer.get_init()
+        if info is None:
+            return {}
+        sample_rate, _, channels = info
+        specs = {
+            "tag": [(520, 880, 0.055, 0.30, "square"), (880, 420, 0.065, 0.22, "square")],
+            "miss": [(210, 140, 0.075, 0.22, "sine")],
+            "capture": [(440, 440, 0.09, 0.26, "sine"), (660, 660, 0.14, 0.28, "sine")],
+            "select": [(620, 620, 0.045, 0.18, "sine")],
+            "start": [(440, 587, 0.09, 0.25, "sine")],
+            "pause": [(360, 300, 0.055, 0.18, "sine")],
+            "win": [
+                (523, 523, 0.10, 0.26, "sine"),
+                (659, 659, 0.10, 0.26, "sine"),
+                (784, 784, 0.18, 0.30, "sine"),
+            ],
+        }
+        return {
+            name: pygame.mixer.Sound(buffer=_make_tone_bytes(segs, sample_rate, channels))
+            for name, segs in specs.items()
+        }
+    except pygame.error:
+        return {}
+
+
+def _play_sound(sounds, name):
+    snd = sounds.get(name)
+    if snd is not None:
+        snd.play()
+
+
+def _get_menu_rects(pygame):
+    """Return logical canvas rects for the start menu card, mode buttons, and start button."""
+    card = pygame.Rect(WINDOW_W // 2 - 310, WINDOW_H // 2 - 255, 620, 510)
+    mode_rects = {}
+    btn_w, btn_h = 266, 52
+    gap_x, gap_y = 20, 12
+    start_x = card.x + 34
+    start_y = card.y + 118
+    for idx, key in enumerate(["1", "2", "3", "4"]):
+        col = idx % 2
+        row = idx // 2
+        mode_rects[key] = pygame.Rect(
+            start_x + col * (btn_w + gap_x),
+            start_y + row * (btn_h + gap_y),
+            btn_w,
+            btn_h,
+        )
+    start_btn = pygame.Rect(card.centerx - 120, card.bottom - 70, 240, 48)
+    return card, mode_rects, start_btn
+
+
+def _draw_start_menu(pygame, screen, sim, fonts):
+    """Draw the start menu with Red team algorithm selection and controls summary."""
+    overlay = pygame.Surface((WINDOW_W, WINDOW_H), pygame.SRCALPHA)
+    overlay.fill((10, 16, 26, 190))
+    screen.blit(overlay, (0, 0))
+
+    card, mode_rects, start_btn = _get_menu_rects(pygame)
+    pygame.draw.rect(screen, (26, 36, 52), card, border_radius=16)
+    pygame.draw.rect(screen, COL_HUD_BORDER, card, 2, border_radius=16)
+
+    title = fonts["title"].render("FLAG ISLE", True, COL_GOLD)
+    screen.blit(title, title.get_rect(center=(card.centerx, card.y + 42)))
+
+    sub = fonts["small"].render("Blue (You + 2 A* Bots)   vs   Red (3 Bots)", True, COL_MUTED)
+    screen.blit(sub, sub.get_rect(center=(card.centerx, card.y + 74)))
+
+    sec1 = fonts["tiny"].render("CHOOSE RED TEAM ALGORITHM (KEYS 1-4 OR CLICK):", True, COL_CYAN)
+    screen.blit(sec1, (card.x + 34, card.y + 98))
+
+    descs = {
+        "1": "All 3 Red bots use A*",
+        "2": "All 3 Red bots use Dijkstra",
+        "3": "All 3 Red bots use Greedy",
+        "4": "A*, Dijkstra, and Greedy",
+    }
+    for key, rect in mode_rects.items():
+        selected = sim.red_mode == key
+        bg = (58, 72, 98) if selected else (34, 46, 66)
+        border = COL_GOLD if selected else COL_HUD_BORDER
+        pygame.draw.rect(screen, bg, rect, border_radius=8)
+        pygame.draw.rect(screen, border, rect, width=2, border_radius=8)
+
+        label = f"[{key}] {RED_MODES[key][0]}"
+        lbl_surf = fonts["small"].render(label, True, COL_GOLD if selected else COL_WHITE)
+        screen.blit(lbl_surf, (rect.x + 12, rect.y + 8))
+        desc_surf = fonts["tiny"].render(descs[key], True, COL_MUTED)
+        screen.blit(desc_surf, (rect.x + 12, rect.y + 30))
+
+    # Controls summary
+    ctrl_box = pygame.Rect(card.x + 34, card.y + 256, card.width - 68, 164)
+    pygame.draw.rect(screen, (20, 28, 42), ctrl_box, border_radius=10)
+    pygame.draw.rect(screen, COL_HUD_BORDER, ctrl_box, 1, border_radius=10)
+
+    c_title = fonts["tiny"].render("CONTROLS", True, COL_CYAN)
+    screen.blit(c_title, (ctrl_box.x + 14, ctrl_box.y + 10))
+
+    left_controls = [
+        "WASD / Arrows : Move (forest 3x slower)",
+        "Space         : Tag enemy (2s cooldown)",
+        "1 / 2 / 3 / 4 : Red algorithm mode",
+        "Tab           : Pause / Resume",
+    ]
+    right_controls = [
+        "H   : Visit heatmap",
+        "P   : Bot path lines",
+        "R   : Restart round",
+        "Esc : Quit",
+    ]
+    for i, line in enumerate(left_controls):
+        screen.blit(fonts["tiny"].render(line, True, COL_WHITE), (ctrl_box.x + 14, ctrl_box.y + 36 + i * 28))
+    for i, line in enumerate(right_controls):
+        screen.blit(fonts["tiny"].render(line, True, COL_WHITE), (ctrl_box.x + 332, ctrl_box.y + 36 + i * 28))
+
+    # Start button
+    pygame.draw.rect(screen, COL_BLUE, start_btn, border_radius=10)
+    pygame.draw.rect(screen, COL_CYAN, start_btn, width=2, border_radius=10)
+    btn_txt = fonts["bold"].render("START  [Enter]", True, COL_WHITE)
+    screen.blit(btn_txt, btn_txt.get_rect(center=start_btn.center))
+
+
+def _draw_pause_overlay(pygame, screen, fonts):
+    overlay = pygame.Surface((WINDOW_W, WINDOW_H), pygame.SRCALPHA)
+    overlay.fill((12, 18, 28, 165))
+    screen.blit(overlay, (0, 0))
+
+    card = pygame.Rect(WINDOW_W // 2 - 190, WINDOW_H // 2 - 80, 380, 160)
+    pygame.draw.rect(screen, (28, 38, 54), card, border_radius=14)
+    pygame.draw.rect(screen, COL_GOLD, card, 2, border_radius=14)
+
+    t_surf = fonts["title"].render("PAUSED", True, COL_GOLD)
+    screen.blit(t_surf, t_surf.get_rect(center=(card.centerx, card.y + 46)))
+
+    h1 = fonts["small"].render("Press [Tab] to Resume", True, COL_WHITE)
+    screen.blit(h1, h1.get_rect(center=(card.centerx, card.y + 94)))
+
+    h2 = fonts["tiny"].render("[R] Restart Round   |   [Esc] Quit", True, COL_MUTED)
+    screen.blit(h2, h2.get_rect(center=(card.centerx, card.y + 126)))
 
 
 def _draw_game_over(pygame, screen, sim, fonts):
@@ -761,23 +1038,38 @@ def _compute_window_size(screen_w, screen_h):
     return int(round(WINDOW_W * scale)), int(round(WINDOW_H * scale))
 
 
+def _compute_present_rect(win_w, win_h):
+    """Return (scale, offset_x, offset_y, draw_w, draw_h) for aspect-preserving blit."""
+    scale = min(win_w / WINDOW_W, win_h / WINDOW_H)
+    draw_w = max(1, int(round(WINDOW_W * scale)))
+    draw_h = max(1, int(round(WINDOW_H * scale)))
+    offset_x = (win_w - draw_w) // 2
+    offset_y = (win_h - draw_h) // 2
+    return scale, offset_x, offset_y, draw_w, draw_h
+
+
+def _window_to_canvas(win_w, win_h, mx, my):
+    """Map a mouse position in window pixels back to logical canvas pixels."""
+    scale, offset_x, offset_y, _, _ = _compute_present_rect(win_w, win_h)
+    return (mx - offset_x) / scale, (my - offset_y) / scale
+
+
 def _present_canvas(pygame, screen, canvas):
     """Draw the logical canvas onto the window surface while preserving aspect ratio."""
     sw, sh = screen.get_size()
     if (sw, sh) == (WINDOW_W, WINDOW_H):
         screen.blit(canvas, (0, 0))
         return
-    scale = min(sw / WINDOW_W, sh / WINDOW_H)
-    dw = max(1, int(round(WINDOW_W * scale)))
-    dh = max(1, int(round(WINDOW_H * scale)))
+    _, ox, oy, dw, dh = _compute_present_rect(sw, sh)
     scaled = pygame.transform.smoothscale(canvas, (dw, dh))
     screen.fill(COL_BG)
-    screen.blit(scaled, ((sw - dw) // 2, (sh - dh) // 2))
+    screen.blit(scaled, (ox, oy))
 
 
 def main():
     import pygame
 
+    pygame.mixer.pre_init(22050, -16, 1, 512)
     pygame.init()
     info = pygame.display.Info()
     win_w, win_h = _compute_window_size(info.current_w, info.current_h)
@@ -785,6 +1077,7 @@ def main():
     canvas = pygame.Surface((WINDOW_W, WINDOW_H))
     pygame.display.set_caption("Flag Isle — AI Lab Capture Game")
     clock = pygame.time.Clock()
+    sounds = _build_sounds(pygame)
 
     fonts = {
         "micro": pygame.font.SysFont("consolas,dejavusansmono,arial", 10, bold=True),
@@ -797,6 +1090,7 @@ def main():
 
     sim = GameSimulation()
     terrain_surface = _build_terrain_surface(pygame, sim.grid)
+    _, menu_mode_rects, menu_start_btn = _get_menu_rects(pygame)
 
     key_to_dir = {
         pygame.K_w: (0, -1),
@@ -820,6 +1114,9 @@ def main():
     }
     held_dirs = []  # Stack tracks most recently pressed 4-dir movement key
     show_paths = True
+    show_heatmap = False
+    in_menu = True
+    paused = False
     popups = []
     anim_time = 0.0
     running = True
@@ -832,74 +1129,132 @@ def main():
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 running = False
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and in_menu:
+                sw, sh = screen.get_size()
+                cx, cy = _window_to_canvas(sw, sh, event.pos[0], event.pos[1])
+                for key, rect in menu_mode_rects.items():
+                    if rect.collidepoint(cx, cy):
+                        if sim.set_red_mode(key, advance_round=False):
+                            _play_sound(sounds, "select")
+                if menu_start_btn.collidepoint(cx, cy):
+                    in_menu = False
+                    paused = False
+                    held_dirs.clear()
+                    _play_sound(sounds, "start")
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
                     running = False
-                elif event.key == pygame.K_p:
-                    show_paths = not show_paths
-                elif event.key == pygame.K_r:
-                    sim.reset()
-                    popups.clear()
-                elif event.key in key_to_mode:
-                    mode_key = key_to_mode[event.key]
-                    if sim.set_red_mode(mode_key):
+                elif in_menu:
+                    if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                        in_menu = False
+                        paused = False
+                        held_dirs.clear()
+                        _play_sound(sounds, "start")
+                    elif event.key in key_to_mode:
+                        mode_key = key_to_mode[event.key]
+                        if sim.set_red_mode(mode_key, advance_round=False):
+                            _play_sound(sounds, "select")
+                else:
+                    if event.key == pygame.K_TAB and not sim.game_over:
+                        paused = not paused
+                        held_dirs.clear()
+                        _play_sound(sounds, "pause")
+                    elif event.key == pygame.K_p:
+                        show_paths = not show_paths
+                    elif event.key == pygame.K_h:
+                        show_heatmap = not show_heatmap
+                    elif event.key == pygame.K_r:
+                        sim.reset()
+                        paused = False
+                        held_dirs.clear()
                         popups.clear()
-                        popups.append({
-                            "text": f"RED MODE: {RED_MODES[mode_key][0].upper()}",
-                            "x": WINDOW_W // 2,
-                            "y": TOP_HUD_HEIGHT + 34,
-                            "color": COL_GOLD,
-                            "life": 1.3,
-                        })
-                elif event.key == pygame.K_SPACE:
-                    tag_pressed = True
-                elif event.key in key_to_dir:
-                    direction = key_to_dir[event.key]
-                    if direction not in held_dirs:
-                        held_dirs.append(direction)
+                        _play_sound(sounds, "start")
+                        if sim.ambush_tile is not None:
+                            popups.append({
+                                "text": f"ROUND {sim.round_number} — AMBUSH {sim.ambush_tile}",
+                                "x": WINDOW_W // 2,
+                                "y": TOP_HUD_HEIGHT + 34,
+                                "color": COL_GOLD,
+                                "life": 1.4,
+                            })
+                    elif event.key in key_to_mode:
+                        mode_key = key_to_mode[event.key]
+                        if sim.set_red_mode(mode_key):
+                            paused = False
+                            held_dirs.clear()
+                            popups.clear()
+                            _play_sound(sounds, "select")
+                            banner = f"RED MODE: {RED_MODES[mode_key][0].upper()}"
+                            if sim.ambush_tile is not None:
+                                banner += f" | R{sim.round_number} AMBUSH"
+                            popups.append({
+                                "text": banner,
+                                "x": WINDOW_W // 2,
+                                "y": TOP_HUD_HEIGHT + 34,
+                                "color": COL_GOLD,
+                                "life": 1.4,
+                            })
+                    elif event.key == pygame.K_SPACE and not paused and not sim.game_over:
+                        tag_pressed = True
+                    elif event.key in key_to_dir and not paused:
+                        direction = key_to_dir[event.key]
+                        if direction not in held_dirs:
+                            held_dirs.append(direction)
             elif event.type == pygame.KEYUP:
                 if event.key in key_to_dir:
                     direction = key_to_dir[event.key]
                     if direction in held_dirs:
                         held_dirs.remove(direction)
 
-        move_dir = held_dirs[-1] if held_dirs else None
-        sim_events = sim.step(dt, human_move_dir=move_dir, human_tag_pressed=tag_pressed)
+        if not in_menu and not paused:
+            move_dir = held_dirs[-1] if held_dirs else None
+            sim_events = sim.step(dt, human_move_dir=move_dir, human_tag_pressed=tag_pressed)
 
-        for ev in sim_events:
-            if ev["type"] == "tag":
-                px, py = _tile_center_px(ev["pos"])
-                popups.append({"text": "TAG!", "x": px, "y": py - 14, "color": COL_GOLD, "life": 0.75})
-            elif ev["type"] == "miss":
-                px, py = _tile_center_px(ev["pos"])
-                popups.append({"text": "MISS", "x": px, "y": py - 14, "color": COL_CYAN, "life": 0.45})
-            elif ev["type"] == "capture":
-                px, py = _tile_center_px(ev["pos"])
-                col = COL_BLUE_SOFT if ev["team"] == "blue" else COL_RED_SOFT
-                popups.append({"text": "CAPTURED!", "x": px, "y": py - 18, "color": col, "life": 0.9})
+            for ev in sim_events:
+                if ev["type"] == "tag":
+                    px, py = _tile_center_px(ev["pos"])
+                    popups.append({"text": "TAG!", "x": px, "y": py - 14, "color": COL_GOLD, "life": 0.75})
+                    _play_sound(sounds, "tag")
+                elif ev["type"] == "miss":
+                    px, py = _tile_center_px(ev["pos"])
+                    popups.append({"text": "MISS", "x": px, "y": py - 14, "color": COL_CYAN, "life": 0.45})
+                    _play_sound(sounds, "miss")
+                elif ev["type"] == "capture":
+                    px, py = _tile_center_px(ev["pos"])
+                    col = COL_BLUE_SOFT if ev["team"] == "blue" else COL_RED_SOFT
+                    popups.append({"text": "CAPTURED!", "x": px, "y": py - 18, "color": col, "life": 0.9})
+                    _play_sound(sounds, "capture")
+                elif ev["type"] == "game_over":
+                    _play_sound(sounds, "win")
 
-        # Update floating popups
-        alive_popups = []
-        for p in popups:
-            p["life"] -= dt
-            p["y"] -= 26 * dt
-            if p["life"] > 0.0:
-                alive_popups.append(p)
-        popups = alive_popups
+            # Update floating popups
+            alive_popups = []
+            for p in popups:
+                p["life"] -= dt
+                p["y"] -= 26 * dt
+                if p["life"] > 0.0:
+                    alive_popups.append(p)
+            popups = alive_popups
 
         # Draw frame onto logical canvas, then scale smoothly to fit the window
         canvas.fill(COL_BG)
         canvas.blit(terrain_surface, (0, TOP_HUD_HEIGHT))
         _draw_water_ripples(pygame, canvas, sim.grid, anim_time)
         _draw_base_zones(pygame, canvas, fonts)
-        if show_paths:
+        if show_heatmap and not in_menu:
+            _draw_heatmap(pygame, canvas, sim, fonts)
+        if show_paths and not in_menu:
             _draw_paths(pygame, canvas, sim)
         _draw_flags(pygame, canvas, sim, fonts, anim_time)
         _draw_units(pygame, canvas, sim, fonts)
         _draw_popups(pygame, canvas, popups, fonts)
-        _draw_hud(pygame, canvas, sim, fonts, show_paths)
+        _draw_hud(pygame, canvas, sim, fonts, show_paths, show_heatmap)
 
-        if sim.game_over:
+        if in_menu:
+            _draw_start_menu(pygame, canvas, sim, fonts)
+        elif paused and not sim.game_over:
+            _draw_pause_overlay(pygame, canvas, fonts)
+        elif sim.game_over:
             _draw_game_over(pygame, canvas, sim, fonts)
 
         _present_canvas(pygame, screen, canvas)

@@ -1,0 +1,4 @@
+algorithm,maps,optimal_count,optimal_pct,avg_cost,avg_steps,avg_nodes_expanded,avg_time_ms
+A*,100,100,100.0,45.96,34.26,181.49,0.267003
+Dijkstra,100,100,100.0,45.96,33.74,323.05,0.399625
+Greedy,100,6,6.0,55.24,34.68,45.65,0.052164
