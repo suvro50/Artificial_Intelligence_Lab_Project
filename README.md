@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Flag Isle
 
 A 2D top-down team capture game built in Python with Pygame for a university AI Lab project. All pathfinding algorithms (`A*`, `Dijkstra`, and `Greedy Best-First`) are implemented from scratch using only Python's standard library.
@@ -70,3 +71,6 @@ Benchmark outputs are saved to `benchmark_results/`:
 | `P` | Toggle bot path overlay |
 | `R` | Restart round (keeps visit counts) |
 | `Esc` | Quit |
+=======
+# Artificial_Intelligence_Lab_Project
+>>>>>>> 746e6cb51d6243144556bedcf6e351d43c4cfa8c
